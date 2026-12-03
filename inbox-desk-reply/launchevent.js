@@ -1,9 +1,10 @@
 /*
  * Inbox Desk Reply - Outlook add-in, event handler.
  *
- * Runs when a new message window opens. For a reply or reply-all it asks the
- * HMC reply writer (a Make scenario) for the reply text and places it at the
- * top of the reply. Nothing is sent.
+ * Runs when a new message window opens. For a reply, reply-all or forward it
+ * asks the HMC reply writer (a Make scenario) for the text and places it at the
+ * top of the window. A forward is addressed to HMC administration. Nothing is
+ * sent.
  *
  * Classic Outlook on Windows loads this one file on its own, so it has no
  * imports, does not wait for Office.onReady, keeps to ES2016 syntax and uses
@@ -47,15 +48,25 @@ function hmcParagraphsToHtml(paragraphs) {
   return parts.join("");
 }
 
-/* Reply and reply-all only. If Outlook cannot say what was pressed, go by the subject. */
-function hmcIsReply(composeType, subject) {
+/* Which window this is: "reply" (reply or reply-all), "forward", or "" for a new email. If Outlook cannot say what was pressed, go by the subject. */
+function hmcMode(composeType, subject) {
   if (composeType === "reply" || composeType === "replyAll") {
-    return true;
+    return "reply";
   }
-  if (composeType === "newMail" || composeType === "forward") {
-    return false;
+  if (composeType === "forward") {
+    return "forward";
   }
-  return /^\s*re:/i.test(String(subject || ""));
+  if (composeType === "newMail") {
+    return "";
+  }
+  var text = String(subject || "");
+  if (/^\s*re:/i.test(text)) {
+    return "reply";
+  }
+  if (/^\s*fwd?:/i.test(text)) {
+    return "forward";
+  }
+  return "";
 }
 
 /* Guard: email text may only be sent to a Make webhook address. */
@@ -75,10 +86,10 @@ function hmcEncodeForm(fields) {
 }
 
 /* Validates the reply writer's answer. Throws if it is not in the agreed shape. */
-function hmcReadResponse(text) {
+function hmcReadResponse(text, mode) {
   var data = JSON.parse(text);
   var decision = data && data.decision;
-  var reply = decision && decision.reply;
+  var reply = decision && (mode === "forward" ? decision.forward_admin : decision.reply);
   if (!reply || typeof reply.create !== "boolean") {
     throw new Error("answer not in the agreed shape");
   }
@@ -99,25 +110,30 @@ function hmcReadResponse(text) {
       throw new Error("reply empty or too long");
     }
   }
-  var bcc = [];
-  var list = data.preset && data.preset.message && data.preset.message.bccRecipients;
-  if (Array.isArray(list)) {
-    for (var j = 0; j < list.length; j++) {
-      var address = list[j] && list[j].emailAddress && list[j].emailAddress.address;
-      if (typeof address === "string") {
-        bcc.push(address.trim().toLowerCase());
-      }
-    }
-  }
   return {
     create: reply.create,
     paragraphs: paragraphs,
     reason: decision && typeof decision.reason === "string" ? decision.reason : "",
-    bcc: bcc
+    bcc: hmcPresetAddresses(data.preset && data.preset.message && data.preset.message.bccRecipients),
+    to: hmcPresetAddresses(data.preset && data.preset.toRecipients)
   };
 }
 
-/* Guard: Bcc is only ever added for addresses in the mailbox owner's own domain. */
+/* Addresses from a recipient list in the form the presets use. */
+function hmcPresetAddresses(list) {
+  var addresses = [];
+  if (Array.isArray(list)) {
+    for (var i = 0; i < list.length; i++) {
+      var address = list[i] && list[i].emailAddress && list[i].emailAddress.address;
+      if (typeof address === "string") {
+        addresses.push(address.trim().toLowerCase());
+      }
+    }
+  }
+  return addresses;
+}
+
+/* Guard: To and Bcc are only ever added for addresses in the mailbox owner's own domain. */
 function hmcSameDomain(addresses, userAddress) {
   var at = String(userAddress || "").lastIndexOf("@");
   if (at < 1) {
@@ -209,13 +225,13 @@ function hmcGetRecipients(field, done) {
     }
     var addresses = [];
     for (var i = 0; i < result.value.length; i++) {
-      addresses.push(result.value[i].emailAddress);
+      addresses.push(result.value[i].emailAddress || result.value[i].displayName || "?");
     }
     done(addresses.join(", "));
   });
 }
 
-function hmcAddBcc(item, addresses, done) {
+function hmcAddRecipients(field, addresses, done) {
   if (addresses.length === 0) {
     done(false);
     return;
@@ -224,7 +240,7 @@ function hmcAddBcc(item, addresses, done) {
   for (var i = 0; i < addresses.length; i++) {
     recipients.push({ displayName: addresses[i], emailAddress: addresses[i] });
   }
-  item.bcc.addAsync(recipients, function (result) {
+  field.addAsync(recipients, function (result) {
     done(result.status === Office.AsyncResultStatus.Succeeded);
   });
 }
@@ -268,7 +284,10 @@ function onNewMessageComposeHandler(event) {
     hmcGetComposeType(item, function (composeType) {
       item.subject.getAsync(function (subjectResult) {
         var subject = subjectResult.status === Office.AsyncResultStatus.Succeeded ? subjectResult.value : "";
-        if (!hmcIsReply(composeType, subject)) {
+        var mode = hmcMode(composeType, subject);
+        var doing = mode === "forward" ? "forward note" : "reply";
+        var label = mode === "forward" ? "Forward note" : "Draft reply";
+        if (mode === "") {
           finish();
           return;
         }
@@ -279,7 +298,7 @@ function onNewMessageComposeHandler(event) {
           fail("Inbox Desk Reply is not set up. Open Reply settings and enter the address and key.");
           return;
         }
-        hmcNotify(item, types.ProgressIndicator, "Inbox Desk is writing your reply...", function () {
+        hmcNotify(item, types.ProgressIndicator, "Inbox Desk is writing your " + doing + "...", function () {
           hmcGetRecipients(item.to, function (to) {
             hmcGetRecipients(item.cc, function (cc) {
               item.body.getAsync(Office.CoercionType.Text, function (bodyResult) {
@@ -289,7 +308,7 @@ function onNewMessageComposeHandler(event) {
                 }
                 var form = hmcEncodeForm({
                   key: key,
-                  composeType: composeType || "reply",
+                  composeType: composeType || mode,
                   subject: subject,
                   to: to,
                   cc: cc,
@@ -302,12 +321,12 @@ function onNewMessageComposeHandler(event) {
                       return;
                     }
                     if (result.status !== 200) {
-                      fail("Inbox Desk could not write this reply. Nothing was added.");
+                      fail("Inbox Desk could not write this " + doing + ". Nothing was added.");
                       return;
                     }
-                    var answer = hmcReadResponse(result.text);
+                    var answer = hmcReadResponse(result.text, mode);
                     if (!answer.create) {
-                      hmcNotify(item, types.InformationalMessage, "No reply written. " + answer.reason, finish);
+                      hmcNotify(item, types.InformationalMessage, "No " + doing + " written. " + answer.reason, finish);
                       return;
                     }
                     item.body.prependAsync(
@@ -315,25 +334,38 @@ function onNewMessageComposeHandler(event) {
                       { coercionType: Office.CoercionType.Html },
                       function (insertResult) {
                         if (insertResult.status !== Office.AsyncResultStatus.Succeeded) {
-                          fail("Inbox Desk wrote a reply but could not place it in this email.");
+                          fail("Inbox Desk wrote the " + doing + " but could not place it in this email.");
                           return;
                         }
-                        var ownDomain = hmcSameDomain(answer.bcc, Office.context.mailbox.userProfile.emailAddress);
-                        var bcc = hmcNotOnEmail(ownDomain, to, cc, bodyResult.value);
-                        hmcAddBcc(item, bcc, function (added) {
-                          var note = "Draft reply written. Bcc could not be added.";
-                          if (bcc.length === 0) {
-                            note = "Draft reply written. No Bcc needed.";
-                          } else if (added) {
-                            note = "Draft reply written and Bcc added.";
-                          }
-                          hmcNotify(item, types.InformationalMessage, note + " Check it and complete any [TJ: ...] markers before sending.", finish);
+                        var owner = Office.context.mailbox.userProfile.emailAddress;
+                        /* A forward goes to administration unless TJ has already put someone in To. */
+                        hmcGetRecipients(item.to, function (toNow) {
+                          var addTo = mode === "forward" && toNow === "" ? hmcSameDomain(answer.to, owner) : [];
+                          hmcAddRecipients(item.to, addTo, function (toAdded) {
+                            var bcc = hmcNotOnEmail(hmcSameDomain(answer.bcc, owner), toNow + "," + addTo.join(","), cc, bodyResult.value);
+                            hmcAddRecipients(item.bcc, bcc, function (bccAdded) {
+                              var note = label + " written";
+                              if (bcc.length === 0) {
+                                note += ". No Bcc needed.";
+                              } else if (bccAdded) {
+                                note += " and Bcc added.";
+                              } else {
+                                note += ". Bcc could not be added.";
+                              }
+                              if (mode === "forward" && toNow !== "") {
+                                note += " To left as set.";
+                              } else if (addTo.length > 0 && !toAdded) {
+                                note += " To could not be added.";
+                              }
+                              hmcNotify(item, types.InformationalMessage, note + " Check it and complete any [TJ: ...] markers before sending.", finish);
+                            });
+                          });
                         });
                       }
                     );
                   })
                   .catch(function () {
-                    fail("Inbox Desk could not write this reply. Nothing was added.");
+                    fail("Inbox Desk could not write this " + doing + ". Nothing was added.");
                   });
               });
             });
@@ -356,10 +388,11 @@ if (typeof module !== "undefined" && module.exports) {
     HMC: HMC,
     hmcEscapeHtml: hmcEscapeHtml,
     hmcParagraphsToHtml: hmcParagraphsToHtml,
-    hmcIsReply: hmcIsReply,
+    hmcMode: hmcMode,
     hmcIsAllowedUrl: hmcIsAllowedUrl,
     hmcEncodeForm: hmcEncodeForm,
     hmcReadResponse: hmcReadResponse,
+    hmcPresetAddresses: hmcPresetAddresses,
     hmcSameDomain: hmcSameDomain,
     hmcChainAddresses: hmcChainAddresses,
     hmcNotOnEmail: hmcNotOnEmail
